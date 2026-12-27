@@ -1,6 +1,6 @@
 from decimal import Decimal
 from functools import lru_cache
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -19,6 +19,9 @@ class Settings(BaseSettings):
     redis_url: str = "redis://localhost:6379/0"
     eval_provider: Literal["fake", "openai", "anthropic"] = "fake"
     openai_api_key: str | None = None
+    openai_base_url: str = "https://api.openai.com/v1"
+    # Merged into every chat request, for options the OpenAI API does not have.
+    openai_extra_body: dict[str, Any] = {}
     anthropic_api_key: str | None = None
     provider_request_timeout_ms: int = 60_000
     retry_max_attempts: int = 5

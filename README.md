@@ -1,247 +1,122 @@
-# llm-eval-harness
+# LLMvalHarness
 
-An LLM evaluation harness: define task sets, run them against model endpoints
-through Celery workers, grade outputs deterministically and/or with an LLM
-judge, route disagreements to a human review queue, and rank models on a
-leaderboard.
+I built a harness that runs a set of questions against several language models, grades the answers and ranks the models.
+Celery workers make the model calls, a pattern check and an LLM judge grade each answer, and cases where they disagree go to a human review queue.
+It uses FastAPI, PostgreSQL, Redis and Celery.
 
-Stack: FastAPI + Pydantic v2, SQLAlchemy 2.0 (async) + Alembic, PostgreSQL 16,
-Redis 7, Celery, Docker Compose, pytest (+ coverage), ruff, mypy.
+I ran it on an M3 MacBook Air (16 GB) against DeepSeek's hosted models, with 16 calls at a time.
 
-## Architecture
+## Results
 
-```
-                        +---------------------------------------------+
-                        |                    API (FastAPI)             |
-                        |  /v1/task-sets  /v1/eval-runs  /v1/models   |
-                        |  /v1/review-queue  /v1/leaderboard          |
-                        +----+----------------------+-----------------+
-                             |                      |
-                      reads/writes                 | publishes run items
-                             |                      v
-                     +-------+--------+   +---------------------+
-                     | PostgreSQL 16  |   |       Redis 7       |
-                     | task sets,     |<--+ artifacts:          |
-                     | runs, items,   |   | artifact:{run_item} |
-                     | grades, review |   | queues: evals, dlq  |
-                     +-------+--------+   +----------+----------+
-                             ^                       |
-                             | results, grades       | tasks
-                             |                       v
-                     +-------+-----------------------+
-                     |     Celery workers (evals)    |
-                     |  retries, DLQ, cost rollup    |
-                     +-------+-----------------------+
-                             | complete(prompt, model_id)
-                             v
-                     +-------------------------------+
-                     | Provider adapters             |
-                     | openai | anthropic | fake     |
-                     +-------------------------------+
-                             |
-                             v
-                     +-------------------------------+
-                     | Graders                      |
-                     | exact_match | regex | judge  |
-                     +-------------------------------+
-                             |
-              disagreement / low confidence
-                             v
-                     +-------------------------------+
-                     | Review queue (human)          |
-                     | claim -> resolve -> label     |
-                     +-------------------------------+
-                             |
-                             v
-                     +-------------------------------+
-                     | Leaderboard (SQL aggregates)  |
-                     | mean score, p95, cost, history|
-                     +-------------------------------+
-```
+### Two real models
 
-## Quickstart (zero API keys)
+120 public questions: 60 from GSM8K (school maths) and 60 from MMLU (multiple choice). Each run of 240 answers took about 42 seconds and cost $0.10 with the judge.
 
-Everything below runs against `FakeProvider`, a deterministic no-key provider
-used for local dev and tests.
+| Model | GSM8K right | MMLU right | Median time | 95th percentile | Cost per 1,000 answers |
+| --- | --- | --- | --- | --- | --- |
+| deepseek-flash | 60/60 | 56/60 | 1.1 s | 2.3 s | $0.16 |
+| deepseek-v4-pro | 60/60 | 56/60 | 2.1 s | 3.7 s | $0.47 |
 
-```bash
-docker compose up -d --build   # postgres + redis + api + worker
-make migrate                   # apply alembic migrations
-make load                      # creates a throwaway admin key, seeds 50x3, runs an eval
-```
+These questions do not separate the two models. The larger one took about twice as long and cost three times as much for the same score.
 
-API endpoints require an API key (hashed in Postgres, roles admin/reviewer).
-Create one for manual use:
+([results/reference.json](results/reference.json))
 
-```bash
-docker compose exec api python scripts/create_api_key.py dev-admin admin
-# prints the raw key exactly once
-```
+### Can the judge be trusted?
 
-Then poke the API (host port 8002 by default):
+I ran the same questions twice, with deepseek-flash as the judge both times.
 
-```bash
-curl -H "X-API-Key: <key>" localhost:8002/v1/task-sets
-curl -H "X-API-Key: <key>" "localhost:8002/v1/leaderboard"
-curl localhost:8002/healthz          # liveness, no auth
-curl localhost:8002/readyz           # postgres + redis + broker, no auth
-curl localhost:8002/metrics          # prometheus, no auth
-```
+| What the judge sees | Agrees with the pattern check | Wrong answers it passed | Right answers it rejected |
+| --- | --- | --- | --- |
+| Question, answer and the correct answer | 240/240 | 0 of 8 | 0 |
+| Question and answer only | 230/240 | 7 of 8 | 3 |
 
-To use a real provider, set `EVAL_PROVIDER=openai|anthropic` plus
-`OPENAI_API_KEY` / `ANTHROPIC_API_KEY` in the environment before `docker
-compose up` (see `.env.example`).
+Without the correct answer, the judge passed 7 of the 8 wrong answers. All 10 disagreements went to the review queue, but only because the pattern check was there too. A judge alone would have hidden them.
 
-## API reference
+An AI model read the 10 disagreements; no person checked them. It thinks two of the questions are faulty: one MMLU question has garbled choices, and one GSM8K question can be read two ways.
 
-| Method | Path | Description |
-| --- | --- | --- |
-| GET | `/healthz` | Liveness check (no auth) |
-| GET | `/readyz` | Readiness: Postgres + Redis + broker (no auth) |
-| GET | `/metrics` | Prometheus metrics (no auth) |
-| POST | `/v1/api-keys` | Create API key (admin); raw key returned once |
-| GET | `/v1/api-keys` | List API keys (admin) |
-| DELETE | `/v1/api-keys/{id}` | Revoke API key (admin) |
-| POST | `/v1/task-sets` | Create task set (admin) |
-| GET | `/v1/task-sets` | List task sets (admin) |
-| GET | `/v1/task-sets/{id}` | Get task set (admin) |
-| POST | `/v1/task-sets/{id}/tasks` | Add task (prompt, capability, grader) (admin) |
-| POST | `/v1/models` | Register model endpoint (admin) |
-| GET | `/v1/models` | List model endpoints (admin) |
-| GET | `/v1/models/{id}` | Get model endpoint (admin) |
-| POST | `/v1/eval-runs` | Start run; fans out task x model items, enqueues to Celery, 202 (admin) |
-| GET | `/v1/eval-runs/{id}` | Status + per-model aggregates (counts, mean latency, cost) (admin) |
-| POST | `/v1/eval-runs/{id}/cancel` | Cancel run; workers check before executing (admin) |
-| GET | `/v1/eval-runs/{id}/dead-letters` | List dead-lettered items (admin) |
-| POST | `/v1/dead-letters/{run_item_id}/replay` | Requeue a dead-lettered item (idempotent cost rollup) (admin) |
-| GET | `/v1/review-queue?status=&capability=&limit=` | Review items, oldest first, with prompt, model output, grades (admin/reviewer) |
-| POST | `/v1/review-queue/{id}/claim` | Atomically claim an open review item (409 on conflict) (admin/reviewer) |
-| POST | `/v1/review-queue/{id}/resolve` | Resolve with `{label: 0..1, notes}`; label is authoritative (admin/reviewer) |
-| GET | `/v1/review-queue/stats` | Open/claimed/resolved counts, mean time-to-resolve (admin/reviewer) |
-| GET | `/v1/leaderboard?task_set_id=&capability=` | Per-model mean score, pass rate, n, mean/p95 latency, cost (admin/reviewer) |
-| GET | `/v1/leaderboard/history?model_name=` | Score per model_version over eval runs (regression view) (admin/reviewer) |
-| GET | `/v1/leaderboard/capabilities?model_endpoint_id=` | Score breakdown by capability (admin/reviewer) |
+([results/blind.json](results/blind.json))
 
-Auth: API keys are salted PBKDF2 hashes in Postgres; reviewers can only hit
-`/v1/review-queue*` and `/v1/leaderboard*`, admins everything.
+### Timeouts, retries and dead letters
 
-## Execution pipeline
+I set the request limit to 0.85 seconds, so many real calls timed out.
 
-- A run item is executed by a Celery task on the `evals` queue
-  (`acks_late`, prefetch 1). 429/5xx/timeouts retry with exponential backoff
-  + jitter, max 5 attempts, incrementing `attempt_count`. Exhausted items are
-  `dead_lettered` and published to `evals.dlq`.
-- Cost is priced per 1M tokens (`app/pricing.py`) and rolled into `eval_run`
-  with delta-based updates, so replays never double-count.
-- `MAX_SPEND_PER_RUN_USD` aborts a run once projected spend exceeds the limit:
-  the run is marked failed with a clear error and remaining queued items are
-  failed.
-- Raw provider payloads live in Redis under `artifact:{run_item_id}`;
-  PostgreSQL stores only `artifact_key` (rationale in `app/artifacts.py`).
-- Logs are JSON (structlog) with `request_id` and `eval_run_id` in context;
-  Prometheus metrics at `/metrics`.
+| 40 GSM8K questions, deepseek-flash | |
+| --- | --- |
+| Finished on the first try | 13 |
+| Finished after retries | 10 |
+| Dead-lettered after 5 tries | 17 |
+| Finished after I raised the limit and replayed the dead letters | 40 |
 
-## Grading & review
+([results/short_timeout.json](results/short_timeout.json))
 
-- Deterministic graders (`exact_match` with whitespace/case normalization,
-  `regex`) return 1.0/0.0.
-- The LLM judge scores a rubric from `grader_config` and parses its verdict
-  with Pydantic (`JudgeVerdict`). Parse failure retries once; a second failure
-  records a failed grade (`score = NULL`) — never a silent 0.
-- Tasks with both an expectation and a rubric run both graders.
-- Disagreement (`|det - judge| > 0.5`) or a judge score inside the
-  low-confidence band (0.4–0.6) opens a `review_item`. Thresholds are env
-  configurable (`DISAGREEMENT_THRESHOLD`, `LOW_CONFIDENCE_MIN/MAX`).
+These runs also led to three fixes:
 
-## Leaderboard
+- The request timeout covered each read, not the whole request, so a slow answer never timed out.
+- Judge calls were not retried, and their cost was missing from the run total and the spend limit.
+- A model without a known price now logs a warning.
 
-All aggregations run in SQL (`GROUP BY`, `percentile_cont` for p95) — no
-Python row loops. Effective score precedence per item:
+## Validated and not validated
 
-```
-human reviewer_label (resolved review)  >  llm_judge  >  deterministic
-```
+Validated:
 
-The query is served by the composite index `ix_run_item_task_id_status`
-(`run_item(task_id, status)`, migration `0003`), used to filter succeeded
-items when joining from `task`. At small scale PostgreSQL prefers a seq scan;
-with `SET enable_seqscan = off` the plan uses the index:
+- The full path from the API through Celery, both graders, the review queue and the cost total, with real model answers.
+- Retries, dead letters and replay on real timeouts.
+- 114 tests. CI runs them against PostgreSQL and Redis with a fake provider that needs no key.
 
-```
- ->  Bitmap Heap Scan on run_item ri
-       Recheck Cond: (status = 'succeeded'::run_item_status)
-       ->  Bitmap Index Scan on ix_run_item_task_id_status
-             Index Cond: (status = 'succeeded'::run_item_status)
-```
+Not validated:
 
-Full `EXPLAIN (ANALYZE, BUFFERS)` of the leaderboard query on a 165-item
-database (planner choice: seq scans, `Execution Time: 0.286 ms`):
+- OpenAI and Anthropic models. The OpenAI adapter was tested through DeepSeek's compatible API; the Anthropic adapter has never made a real call.
+- Rate-limit (429) and server (5xx) errors from a real provider. None happened in these runs.
+- The AWS files in `deploy/ecs`. I have not deployed them.
+- Human review by real reviewers.
 
-```
- Sort  (cost=17.70..17.71 rows=5 width=195) (actual time=0.201..0.204 rows=1 loops=1)
-   Sort Key: (round(avg(COALESCE(rv.reviewer_label, jg.score, dg.score)), 3)) DESC, me.name
-   ->  GroupAggregate  (cost=15.33..16.57 rows=5 width=195)
-         Group Key: me.id
-         ->  Sort  (cost=15.33..15.42 rows=39 width=45)
-               ->  Hash Join  (cost=6.11..14.30 rows=39 width=45)
-                     Hash Cond: (ri.model_endpoint_id = me.id)
-                     ->  Hash Left Join  (cost=5.00..12.99 rows=39 width=34)
-                           Hash Cond: (ri.id = dg.run_item_id)
-                           ->  Hash Left Join  (cost=3.96..11.80 rows=39 width=47)
-                                 Hash Cond: (ri.id = jg.run_item_id)
-                                 ->  Hash Left Join  (cost=2.93..10.61 rows=39 width=44)
-                                       Hash Cond: (ri.id = rv.run_item_id)
-                                       ->  Hash Join  (cost=1.90..9.42 rows=39 width=39)
-                                             Hash Cond: (ri.task_id = t.id)
-                                             ->  Seq Scan on run_item ri
-                                                   Filter: (status = 'succeeded'::run_item_status)
-                                             ->  Hash  ->  Seq Scan on task t
-                                                         Filter: (task_set_id = $0)
- Planning Time: 1.404 ms
- Execution Time: 0.286 ms
-```
+## How it works
 
-## Benchmark
+1. `POST /v1/eval-runs` creates one item for each question and model, and queues them in Redis.
+2. A worker calls the model. Timeouts, 429 and 5xx errors are retried with growing waits, up to 5 tries. After that the item is dead-lettered and can be replayed.
+3. The pattern or exact-match grader gives 0 or 1. The judge scores a rubric. An unreadable judge reply is retried once, then stored as "no score", never as 0.
+4. If the two graders differ by more than 0.5, or the judge scores between 0.4 and 0.6, the item goes to review. A human label overrides both graders on the leaderboard.
+5. `MAX_SPEND_PER_RUN_USD` stops a run that gets too expensive.
 
-`make load` seeds 50 tasks x 3 models (150 run items) and runs them through
-the real Celery pipeline against `FakeProvider` (4 worker processes, Docker
-Desktop on an Apple Silicon Mac):
+The endpoints are listed in [docs/API.md](docs/API.md), the design choices in [docs/DESIGN.md](docs/DESIGN.md) and the deployment steps in [docs/DEPLOY.md](docs/DEPLOY.md).
 
-```
-eval run finished with status=completed
-wall clock: 2.49s
-throughput: 60.3 items/s
+## How to run
 
-per-model aggregates:
-  fake-model-0: succeeded=50 failed=0 dead_lettered=0 mean_latency_ms=13.26
-  fake-model-1: succeeded=50 failed=0 dead_lettered=0 mean_latency_ms=12.08
-  fake-model-2: succeeded=50 failed=0 dead_lettered=0 mean_latency_ms=12.64
-```
-
-Throughput is bounded by the FakeProvider being instant — real providers will
-dominate the wall clock with their own latency.
-
-## Deployment
-
-- Production compose: `docker-compose.prod.yml` (multi-stage image, pinned
-  deps via `requirements.lock.txt`, healthchecks, no bind mounts).
-- ECS Fargate task definitions + RDS/ElastiCache CloudFormation under
-  `deploy/ecs/`; images push to ECR on every push to `main`
-  (`.github/workflows/deploy.yml`).
-- Step-by-step instructions and the env var table: `docs/DEPLOY.md`.
-- Design rationale and known limits: `docs/DESIGN.md`.
-
-## Development
+Without a key, using the fake provider:
 
 ```bash
-make up          # build + start everything
-make migrate     # alembic upgrade head
-make test        # pytest (111 tests)
-make coverage    # pytest + coverage, >=80% required on app/{graders,workers,api}
-make typecheck   # mypy app tests
-make lint        # ruff check + format check
-make load        # seed_and_run benchmark script
+docker compose up -d --build
+make migrate
+make load    # 50 questions x 3 fake models
+make test
 ```
 
-CI (`.github/workflows/ci.yml`) runs ruff, mypy, and pytest (with coverage
-gate) against PostgreSQL 16 and Redis 7 service containers.
+With real models, set these in `.env` and restart the containers:
+
+```bash
+EVAL_PROVIDER=openai
+OPENAI_API_KEY=...
+OPENAI_BASE_URL=https://api.deepseek.com
+OPENAI_EXTRA_BODY={"thinking":{"type":"disabled"},"temperature":0}
+JUDGE_MODEL_ID=deepseek-flash
+```
+
+```bash
+export EVAL_API_KEY=$(docker compose exec -T api python scripts/create_api_key.py run admin | tail -1)
+python scripts/evaluate_models.py --models deepseek-flash deepseek-v4-pro --out results/reference.json
+```
+
+Add `--blind` to hide the correct answer from the judge. The script also reads PostgreSQL and Redis directly, so `DATABASE_URL` and `REDIS_URL` must point at them.
+
+## Limitations
+
+- 120 well-known questions are too few and too easy to rank these models. They may also be in the models' training data.
+- The judge is one of the two tested models, so it may favour its own mistakes.
+- Eight wrong answers show the problem with a judge that has no reference, but not how often it happens.
+- Each setup was run once.
+
+## What I learned
+
+- TODO
+- TODO
+- TODO

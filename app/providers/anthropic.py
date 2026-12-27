@@ -1,3 +1,4 @@
+import asyncio
 import time
 from typing import Any
 
@@ -40,9 +41,14 @@ class AnthropicProvider(BaseProvider):
         }
         start = time.perf_counter()
         try:
-            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+            # httpx limits each read, not the whole request; a server that keeps the
+            # connection busy would never time out without the outer limit.
+            async with (
+                asyncio.timeout(self.timeout_seconds),
+                httpx.AsyncClient(timeout=self.timeout_seconds) as client,
+            ):
                 response = await client.post(url, json=payload, headers=headers)
-        except httpx.TimeoutException as exc:
+        except (TimeoutError, httpx.TimeoutException) as exc:
             raise RetryableProviderError(f"anthropic request timed out: {exc}") from exc
         except httpx.HTTPError as exc:
             raise RetryableProviderError(f"anthropic transport error: {exc}") from exc
