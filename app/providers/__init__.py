@@ -36,6 +36,8 @@ def get_provider() -> BaseProvider:
     if settings.eval_provider == "openai":
         return OpenAIProvider(
             api_key=settings.openai_api_key or "",
+            base_url=settings.openai_base_url,
+            extra_body=settings.openai_extra_body,
             timeout_seconds=settings.provider_request_timeout_ms / 1000,
         )
     return AnthropicProvider(

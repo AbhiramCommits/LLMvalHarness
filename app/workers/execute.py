@@ -43,6 +43,7 @@ from app.models import (
 )
 from app.pricing import compute_cost
 from app.providers import (
+    CompletionResult,
     NonRetryableProviderError,
     Provider,
     RetryableProviderError,
@@ -95,6 +96,34 @@ def backoff_delay(attempt: int, config: RetryConfig) -> float:
         config.max_delay_seconds,
     )
     return exponential + random.uniform(0, exponential / 2)
+
+
+class JudgeProvider:
+    """Retries the judge's calls like the model's own and adds up what they cost."""
+
+    def __init__(self, inner: Provider, retry: RetryConfig) -> None:
+        self.inner = inner
+        self.retry = retry
+        self.cost = Decimal("0")
+        self.tokens = 0
+
+    async def complete(self, prompt: str, model_id: str) -> CompletionResult:
+        for attempt in range(1, self.retry.max_attempts):
+            try:
+                return await self._complete_once(prompt, model_id)
+            except RetryableProviderError as exc:
+                logger.warning("judge attempt %d failed: %s", attempt, exc)
+                await asyncio.sleep(backoff_delay(attempt, self.retry))
+        return await self._complete_once(prompt, model_id)
+
+    async def _complete_once(self, prompt: str, model_id: str) -> CompletionResult:
+        result = await self.inner.complete(prompt, model_id)
+        self.cost += compute_cost(model_id, result.prompt_tokens, result.completion_tokens)
+        self.tokens += result.prompt_tokens + result.completion_tokens
+        return result
+
+    def with_base_url(self, base_url: str) -> Provider:
+        return JudgeProvider(self.inner.with_base_url(base_url), self.retry)
 
 
 @celery_app.task(name="evals.execute_run_item")
@@ -307,12 +336,13 @@ async def execute_run_item(
     # Grading runs after the item is finalized. A judge parse failure records
     # a failed Grade; any other pipeline error fails the item explicitly.
     grading_error: Exception | None = None
+    judge = JudgeProvider(provider, retry_config)
     try:
         await grade_run_item(
             rid,
             task,
             result.text,
-            provider=provider,
+            provider=judge,
             session_factory=factory,
         )
     except Exception as exc:
@@ -321,6 +351,9 @@ async def execute_run_item(
         await _mark_failed(factory, rid, f"grading pipeline failed: {exc}")
         EVAL_ITEMS.labels(status="failed", model=endpoint.name).inc()
 
+    if judge.tokens:
+        await _add_judge_cost(factory, eval_run_id, judge)
+        await _abort_over_budget(factory, eval_run_id, spend_limit)
     await _maybe_complete_run(factory, eval_run_id)
 
     if grading_error is not None:
@@ -334,6 +367,24 @@ async def execute_run_item(
         cost,
     )
     return {"status": RunItemStatus.succeeded.value}
+
+
+async def _add_judge_cost(
+    factory: async_sessionmaker[AsyncSession],
+    eval_run_id: uuid.UUID,
+    judge: JudgeProvider,
+) -> None:
+    """Count judge calls in the run total, so the spend limit covers them too."""
+    async with factory() as session:
+        async with session.begin():
+            await session.execute(
+                update(EvalRun)
+                .where(EvalRun.id == eval_run_id)
+                .values(
+                    total_cost_usd=EvalRun.total_cost_usd + judge.cost,
+                    total_tokens=EvalRun.total_tokens + judge.tokens,
+                )
+            )
 
 
 async def _abort_over_budget(

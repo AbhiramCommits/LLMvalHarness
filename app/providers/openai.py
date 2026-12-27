@@ -1,3 +1,4 @@
+import asyncio
 import time
 from typing import Any
 
@@ -19,10 +20,12 @@ class OpenAIProvider(BaseProvider):
         api_key: str,
         base_url: str = "https://api.openai.com/v1",
         timeout_seconds: float = 60.0,
+        extra_body: dict[str, Any] | None = None,
     ) -> None:
         self.api_key = api_key
         self.base_url: str = base_url
         self.timeout_seconds = timeout_seconds
+        self.extra_body = extra_body or {}
 
     async def complete(self, prompt: str, model_id: str) -> CompletionResult:
         if not self.api_key:
@@ -31,16 +34,22 @@ class OpenAIProvider(BaseProvider):
         payload: dict[str, Any] = {
             "model": model_id,
             "messages": [{"role": "user", "content": prompt}],
+            **self.extra_body,
         }
         start = time.perf_counter()
         try:
-            async with httpx.AsyncClient(timeout=self.timeout_seconds) as client:
+            # httpx limits each read, not the whole request; a server that keeps the
+            # connection busy would never time out without the outer limit.
+            async with (
+                asyncio.timeout(self.timeout_seconds),
+                httpx.AsyncClient(timeout=self.timeout_seconds) as client,
+            ):
                 response = await client.post(
                     url,
                     json=payload,
                     headers={"Authorization": f"Bearer {self.api_key}"},
                 )
-        except httpx.TimeoutException as exc:
+        except (TimeoutError, httpx.TimeoutException) as exc:
             raise RetryableProviderError(f"openai request timed out: {exc}") from exc
         except httpx.HTTPError as exc:
             raise RetryableProviderError(f"openai transport error: {exc}") from exc
